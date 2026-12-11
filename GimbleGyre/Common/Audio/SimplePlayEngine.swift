@@ -20,41 +20,31 @@ import AppKit
 extension AVAudioUnit {
 
     var wantsAudioInput: Bool {
-        let componentType = self.auAudioUnit.componentDescription.componentType
+        let componentType = withAUAudioUnit { $0.componentDescription.componentType }
         return componentType == kAudioUnitType_MusicEffect || componentType == kAudioUnitType_Effect
     }
-    
-    static fileprivate func findComponent(type: String, subType: String, manufacturer: String) -> AVAudioUnitComponent? {
-        // Make a component description matching any Audio Unit of the selected component type.
-        let description = AudioComponentDescription(componentType: type.fourCharCode!,
-                                                    componentSubType: subType.fourCharCode!,
-                                                    componentManufacturer: manufacturer.fourCharCode!,
-                                                    componentFlags: 0,
-                                                    componentFlagsMask: 0)
-        return AVAudioUnitComponentManager.shared().components(matching: description).first
+
+    @MainActor
+    fileprivate func loadAudioUnitViewController() async -> ViewController? {
+        let viewController: ViewController? = await withCheckedContinuation { continuation in
+            withAUAudioUnit { audioUnit in
+                audioUnit.requestViewController { continuation.resume(returning: $0) }
+            }
+        }
+        if let viewController { return viewController }
+
+        // The AU has no custom UI: fall back to a generic parameter view.
+        let genericViewController = AUGenericViewController()
+        genericViewController.auAudioUnit = withAUAudioUnit { copy $0 }
+        return genericViewController
     }
-    
-	fileprivate func loadAudioUnitViewController() async -> ViewController? {
-		let viewController = await auAudioUnit.requestViewController()
-
-		if #available(macOS 13.0, iOS 16.0, *) {
-			if viewController == nil {
-				let genericViewController = await AUGenericViewController()
-				await MainActor.run {
-					genericViewController.auAudioUnit = self.auAudioUnit
-				}
-				return genericViewController
-			}
-		}
-
-		return viewController
-	}
 }
 
 /// Manages the interaction with the AudioToolbox and AVFoundation frameworks.
 @MainActor
 @Observable
-public class SimplePlayEngine {
+public class SimplePlayEngine: AudioUnitPlayback {
+    private let loader = AudioUnitLoader()
     
     var avAudioUnit: AVAudioUnit?
     
@@ -90,7 +80,6 @@ public class SimplePlayEngine {
         setPlayerFile(fileURL)
         
         engine.prepare()
-        setupMIDI()
     }
     
     private func setupMIDI() {
@@ -103,39 +92,32 @@ public class SimplePlayEngine {
         }
     }
     
-    func initComponent(type: String, subType: String, manufacturer: String) async -> ViewController? {
-        // Reset the engine to remove any configured audio units.
+    func initComponent(type: String, subType: String, manufacturer: String) async throws -> ViewController? {
         reset()
-        
-        guard let component = AVAudioUnit.findComponent(type: type, subType: subType, manufacturer: manufacturer) else {
-            fatalError("Failed to find component with type: \(type), subtype: \(subType), manufacturer: \(manufacturer))" )
-        }
-        
-        // Instantiate the audio unit.
-        do {
-            let audioUnit = try await AVAudioUnit.instantiate(
-                with: component.audioComponentDescription, options: AudioComponentInstantiationOptions.loadOutOfProcess)
-            
-            self.avAudioUnit = audioUnit
-            
-            self.connect(avAudioUnit: audioUnit)
-            
-            return await audioUnit.loadAudioUnitViewController()
-        } catch {
-            return nil
-        }
+        let audioUnit = try await loader.load(type: type, subType: subType, manufacturer: manufacturer)
+        connect(avAudioUnit: audioUnit)
+        return await audioUnit.loadAudioUnitViewController()
     }
-    
+
     private func setPlayerFile(_ fileURL: URL) {
         do {
             let file = try AVAudioFile(forReading: fileURL)
             self.file = file
-            engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
+            wire(player, to: engine.mainMixerNode, format: file.processingFormat)
         } catch {
             fatalError("Could not create AVAudioFile instance. error: \(error).")
         }
     }
     
+    /// Connects two nodes, reporting a failure instead of silently leaving the graph unwired.
+    private func wire(_ source: AVAudioNode, to destination: AVAudioNode, format: AVAudioFormat?) {
+        do {
+            try engine.connectNode(source, to: destination, format: format)
+        } catch {
+            print("Could not connect \(source) to \(destination). error: \(error).")
+        }
+    }
+
     private func setSessionActive(_ active: Bool) {
 #if os(iOS) || os(visionOS)
         do {
@@ -185,7 +167,7 @@ public class SimplePlayEngine {
         }
         
         let hardwareFormat = engine.outputNode.outputFormat(forBus: 0)
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: hardwareFormat)
+        wire(engine.mainMixerNode, to: engine.outputNode, format: hardwareFormat)
         
         // Start the engine.
         do {
@@ -197,7 +179,11 @@ public class SimplePlayEngine {
         
         if avAudioUnit.wantsAudioInput {
             // Start the player.
-            player.play()
+            do {
+                try player.playAudio()
+            } catch {
+                print("Could not start the player. error: \(error).")
+            }
         }
         
         isPlaying = true
@@ -229,58 +215,44 @@ public class SimplePlayEngine {
         }
     }
     
-    private func resetAudioLoop() {
-        guard let avAudioUnit = self.avAudioUnit else {
-            return
-        }
-        
-        if avAudioUnit.wantsAudioInput {
-            // Connect player -> mixer.
-            guard let format = file?.processingFormat else { fatalError("No AVAudioFile defined (processing format unavailable).") }
-            engine.connect(player, to: engine.mainMixerNode, format: format)
-        }
-    }
-    
     public func reset() {
         connect(avAudioUnit: nil)
     }
-    
+
     public func connect(avAudioUnit: AVAudioUnit?, completion: @escaping (() -> Void) = {}) {
-        guard let avAudioUnit = self.avAudioUnit else {
+        let resumePlayback = isPlaying
+        stopPlaying()
+        if let previous = self.avAudioUnit {
+            engine.disconnectNodeInput(engine.mainMixerNode)
+            engine.detach(previous)
+        }
+        self.avAudioUnit = avAudioUnit
+        scheduleMIDIEventListBlock = nil
+        guard let avAudioUnit else {
+            if let format = file?.processingFormat {
+                wire(player, to: engine.mainMixerNode, format: format)
+            }
+            completion()
             return
         }
-        
-        // Break the audio unit -> mixer connection
-        engine.disconnectNodeInput(engine.mainMixerNode)
-        
-        resetAudioLoop()
-        
-        // We're done with the unit; release all references.
-        engine.detach(avAudioUnit)
-        
+
         // Internal function to resume playing and call the completion handler.
         func rewiringComplete() {
-            scheduleMIDIEventListBlock = auAudioUnit.scheduleMIDIEventListBlock
-            if isPlaying {
-                player.play()
-            }
+            scheduleMIDIEventListBlock = avAudioUnit.withAUAudioUnit { $0.scheduleMIDIEventListBlock }
+            if scheduleMIDIEventListBlock != nil { setupMIDI() }
+            if resumePlayback { startPlaying() }
             completion()
         }
         
         let hardwareFormat = engine.outputNode.outputFormat(forBus: 0)
         
         // Connect the main mixer -> output node
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: hardwareFormat)
+        wire(engine.mainMixerNode, to: engine.outputNode, format: hardwareFormat)
         
-        // Pause the player before re-wiring it. It is not simple to keep it playing across an insertion or deletion.
-        if isPlaying {
-            player.pause()
-        }
-        
-        let auAudioUnit = avAudioUnit.auAudioUnit
-        
-        if !auAudioUnit.midiOutputNames.isEmpty {
-            auAudioUnit.midiOutputEventBlock = midiOutBlock
+        avAudioUnit.withAUAudioUnit { auAudioUnit in
+            if !auAudioUnit.midiOutputNames.isEmpty {
+                auAudioUnit.midiOutputEventBlock = midiOutBlock
+            }
         }
         
         // Attach the AVAudioUnit the graph.
@@ -292,12 +264,12 @@ public class SimplePlayEngine {
             
             // Connect the player -> effect -> mixer.
             if let format = file?.processingFormat {
-                engine.connect(player, to: avAudioUnit, format: format)
-                engine.connect(avAudioUnit, to: engine.mainMixerNode, format: format)
+                wire(player, to: avAudioUnit, format: format)
+                wire(avAudioUnit, to: engine.mainMixerNode, format: format)
             }
         } else {
             let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: hardwareFormat.sampleRate, channels: 2)
-            engine.connect(avAudioUnit, to: engine.mainMixerNode, format: stereoFormat)
+            wire(avAudioUnit, to: engine.mainMixerNode, format: stereoFormat)
         }
         rewiringComplete()
     }

@@ -10,13 +10,13 @@
 			<array>
 				<dict>
 					<key>description</key>
-					<string>GimbleGyreExtension</string>
+					<string>GimbleGyre auto-panner</string>
 					<key>factoryFunction</key>
 					<string>$(PRODUCT_MODULE_NAME).AudioUnitViewController</string>
 					<key>manufacturer</key>
 					<string>WHAC</string>
 					<key>name</key>
-					<string>WasHere Associates: GimbleGyreExtension</string>
+					<string>WasHere Associates: GimbleGyre</string>
 					<key>sandboxSafe</key>
 					<true/>
 					<key>subtype</key>

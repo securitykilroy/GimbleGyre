@@ -14,7 +14,9 @@ import AVFAudio
 @Observable
 class AudioUnitHostModel {
     /// The playback engine used to play audio.
-    private let playEngine = SimplePlayEngine()
+    private let playEngine: any AudioUnitPlayback
+    private(set) var isLoading = false
+    private(set) var loadError: String?
 
     /// The model providing information about the current Audio Unit
     var viewModel = AudioUnitViewModel()
@@ -39,7 +41,9 @@ class AudioUnitHostModel {
     var validationResult: AudioComponentValidationResult?
     var currentValidationData: String?
     
-    init(type: String = "aufx", subType: String = "APAN", manufacturer: String = "WHAC") {
+    init(type: String = "aufx", subType: String = "APAN", manufacturer: String = "WHAC",
+         playEngine: (any AudioUnitPlayback)? = nil, automaticallyLoad: Bool = true) {
+        self.playEngine = playEngine ?? SimplePlayEngine()
         self.type = type
         self.subType = subType
         self.manufacturer = manufacturer
@@ -59,32 +63,38 @@ class AudioUnitHostModel {
         auValString = "\(type) \(subType) \(manufacturer)"
 
         setupNotifications()
-        loadAudioUnit()
+        if automaticallyLoad { Task { await loadAudioUnit() } }
     }
 
-    private func loadAudioUnit() {
-        Task {
-            let viewController = await playEngine.initComponent(type: type, subType: subType, manufacturer: manufacturer)
+    func loadAudioUnit() async {
+        guard !isLoading else { return }
+        isLoading = true
+        loadError = nil
+        audioUnitCrashed = false
+        validationResult = nil
+        currentValidationData = nil
+        viewModel = AudioUnitViewModel(title: auValString, message: "Loading GimbleGyre…")
+        defer { isLoading = false }
 
+        do {
+            let viewController = try await playEngine.initComponent(type: type, subType: subType, manufacturer: manufacturer)
+            viewModel = AudioUnitViewModel(showAudioControls: wantsAudio,
+                                          showMIDIContols: wantsMIDI,
+                                          title: auValString,
+                                          message: "Successfully loaded (\(auValString))",
+                                          viewController: viewController)
+            if isFreeRunning { playEngine.startPlaying() }
             if let audioUnit = playEngine.avAudioUnit {
-                Task { @MainActor in
-                    let (validationResult, validationData) = await validateAU(audioUnit: audioUnit)
-                    self.validationResult = validationResult
-                    self.currentValidationData = validationData
-                }
+                let (result, data) = await validateAU(audioUnit: audioUnit)
+                validationResult = result
+                currentValidationData = data
             }
-                self.viewModel = AudioUnitViewModel(showAudioControls: self.wantsAudio,
-                                                    showMIDIContols: self.wantsMIDI,
-                                                    title: self.auValString,
-                                                    message: "Successfully loaded (\(self.auValString))",
-                                                    viewController: viewController)
-                
-                if self.isFreeRunning {
-                    self.playEngine.startPlaying()
-            }
+        } catch {
+            loadError = error.localizedDescription
+            viewModel = AudioUnitViewModel(title: auValString, message: error.localizedDescription)
         }
     }
-    
+
     private func setupNotifications() {
         let notificationName = Notification.Name(instanceInvalidationNotifcation.rawValue)
         NotificationCenter.default.addObserver(forName: notificationName, object: nil, queue: nil) { [weak self] notification in
@@ -101,7 +111,7 @@ class AudioUnitHostModel {
         await withCheckedContinuation { continuation in
             let validationParameters: [String: Any] = ["ForceValidation": true]
 
-            AudioComponentValidateWithResults(audioUnit.auAudioUnit.component, validationParameters as CFDictionary) { @Sendable result, output in
+            AudioComponentValidateWithResults(audioUnit.withAUAudioUnit { $0.component }, validationParameters as CFDictionary) { @Sendable result, output in
                 let formattedOutput: String
 
                 if let validationDict = output as? [String: Any],

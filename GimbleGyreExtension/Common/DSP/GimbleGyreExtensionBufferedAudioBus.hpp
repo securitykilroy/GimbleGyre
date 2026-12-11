@@ -5,6 +5,8 @@
 //  Created by Ric Messier on 12/8/26.
 //
 
+#pragma once
+
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioUnit/AudioUnit.h>
 #import <AVFoundation/AVFoundation.h>

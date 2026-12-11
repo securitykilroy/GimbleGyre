@@ -53,6 +53,7 @@ public class AudioUnitViewController: AUViewController, AUAudioUnitFactory {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
+        preferredContentSize = CGSize(width: 720, height: 460)
         
         // Accessing the `audioUnit` parameter prompts the AU to be created via createAudioUnit(with:)
         guard let audioUnit = self.audioUnit else {
@@ -106,7 +107,9 @@ public class AudioUnitViewController: AUViewController, AUAudioUnitFactory {
         guard let observableParameterTree = audioUnit.observableParameterTree else {
             return
         }
-        let content = GimbleGyreExtensionMainView(parameterTree: observableParameterTree)
+        let gyre = audioUnit as? GimbleGyreExtensionAudioUnit
+        let content = GimbleGyreExtensionMainView(parameterTree: observableParameterTree,
+                                                  snapshot: { gyre?.displaySnapshot() ?? GyreDisplaySnapshot() })
         let host = HostingController(rootView: content)
         self.addChild(host)
         host.view.frame = self.view.bounds

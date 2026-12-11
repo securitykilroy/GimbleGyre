@@ -11,6 +11,8 @@
 #import <AVFoundation/AVFoundation.h>
 
 #include <vector>
+#include <span>
+#include <algorithm>
 #include "GimbleGyreExtensionDSPKernel.hpp"
 #include "GimbleGyreExtensionBufferedAudioBus.hpp"
 
@@ -18,9 +20,10 @@
 class AUProcessHelper
 {
 public:
-    AUProcessHelper(GimbleGyreExtensionDSPKernel& kernel, BufferedInputBus& bufferedInputBus)
+    AUProcessHelper(GimbleGyreExtensionDSPKernel& kernel, BufferedInputBus& bufferedInputBus, BufferedOutputBus& bufferedOutputBus)
     : mKernel{kernel},
-    mBufferedInputBus(bufferedInputBus)
+    mBufferedInputBus(bufferedInputBus),
+    mBufferedOutputBus(bufferedOutputBus)
     {
     }
     
@@ -41,15 +44,19 @@ public:
         AURenderEvent const *nextEvent = events; // events is a linked list, at the beginning, the nextEvent is the first event
 
         auto callProcess = [this] (AudioBufferList* inBufferListPtr, AudioBufferList* outBufferListPtr, AUEventSampleTime now, AUAudioFrameCount frameCount, AUAudioFrameCount const frameOffset) {
-            for (int channel = 0; channel < inBufferListPtr->mNumberBuffers; ++channel) {
+            UInt32 inCount = std::min<UInt32>(inBufferListPtr->mNumberBuffers, UInt32(mInputBuffers.size()));
+            UInt32 outCount = std::min<UInt32>(outBufferListPtr->mNumberBuffers, UInt32(mOutputBuffers.size()));
+            for (UInt32 channel = 0; channel < inCount; ++channel) {
                 mInputBuffers[channel] = (const float*)inBufferListPtr->mBuffers[channel].mData  + frameOffset;
             }
             
-            for (int channel = 0; channel < outBufferListPtr->mNumberBuffers; ++channel) {
+            for (UInt32 channel = 0; channel < outCount; ++channel) {
                 mOutputBuffers[channel] = (float*)outBufferListPtr->mBuffers[channel].mData + frameOffset;
             }
 
-            mKernel.process(mInputBuffers, mOutputBuffers, now, frameCount);
+            mKernel.process(std::span<const float*>(mInputBuffers.data(), inCount),
+                            std::span<float*>(mOutputBuffers.data(), outCount),
+                            now, frameCount);
         };
         
         while (framesRemaining > 0) {
@@ -131,14 +138,12 @@ public:
 			 See the description of the canProcessInPlace property.
 			 */
 		
-			// If passed null output buffer pointers, process in-place in the input buffer.
+			// Input and output channel counts can differ (e.g. stereo -> 5.1), so we never
+			// process in place: if the host passed null output pointers, use our own buffers.
 			AudioBufferList *outAudioBufferList = outputData;
-			if (outAudioBufferList->mBuffers[0].mData == nullptr) {
-				for (UInt32 i = 0; i < outAudioBufferList->mNumberBuffers; ++i) {
-					outAudioBufferList->mBuffers[i].mData = inAudioBufferList->mBuffers[i].mData;
-				}
-			}
+			mBufferedOutputBus.prepareOutputBufferList(outAudioBufferList, frameCount, false);
 		
+			mKernel.beginRender();
 			processWithEvents(inAudioBufferList, outAudioBufferList, timestamp, frameCount, realtimeEventListHead);
 			return noErr;
 		};
@@ -148,4 +153,5 @@ private:
     std::vector<const float*> mInputBuffers;
     std::vector<float*> mOutputBuffers;
     BufferedInputBus& mBufferedInputBus;
+    BufferedOutputBus& mBufferedOutputBus;
 };

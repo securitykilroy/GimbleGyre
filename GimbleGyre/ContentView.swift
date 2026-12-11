@@ -11,6 +11,9 @@ import SwiftUI
 struct ContentView: View {
     let hostModel: AudioUnitHostModel
     @State private var isSheetPresented = false
+    #if os(macOS)
+    @State private var install = InstallModel()
+    #endif
     
     var margin = 10.0
     var doubleMargin: Double {
@@ -19,6 +22,10 @@ struct ContentView: View {
     
     var body: some View {
         VStack() {
+            #if os(macOS)
+            InstallStatusView(model: install)
+                .padding([.horizontal, .top], doubleMargin)
+            #endif
             VStack {
                 if hostModel.audioUnitCrashed {
                     HStack(spacing: 2) {
@@ -37,8 +44,18 @@ struct ContentView: View {
                             AUViewControllerUI(viewController: viewController)
                                 .padding(margin)
                         } else {
-                            Text(hostModel.viewModel.message)
-                                .frame(minWidth: 400, minHeight: 200)
+                            VStack(spacing: 12) {
+                                Text(hostModel.viewModel.message)
+                                    .multilineTextAlignment(.center)
+                                    .textSelection(.enabled)
+                                if hostModel.isLoading { ProgressView() }
+                                if hostModel.loadError != nil {
+                                    Button("Retry") { Task { await hostModel.loadAudioUnit() } }
+                                        .disabled(hostModel.isLoading)
+                                }
+                            }
+                            .padding()
+                            .frame(minWidth: 720, minHeight: 460)
                         }
                     }
                 }
